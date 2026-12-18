@@ -1,6 +1,7 @@
 """Data loading and preprocessing for the Rohlik Sales Forecasting Challenge v2."""
 
 import os
+import warnings
 import subprocess
 import zipfile
 
@@ -122,3 +123,82 @@ def reduce_memory(df):
         else:
             df[col] = pd.to_numeric(df[col], downcast="integer")
     return df
+
+
+# ---------------------------------------------------------------------------
+# Assignment 2: history and interaction features
+# ---------------------------------------------------------------------------
+
+HISTORY_LAGS = (14, 21, 28, 35)
+ROLLING_WINDOWS = (7, 28)
+MIN_SHIFT = 14  # the test horizon is 14 days, so nothing newer than this is used
+HISTORY_COLS = ([f"lag_{l}" for l in HISTORY_LAGS]
+                + [f"roll_mean_{w}" for w in ROLLING_WINDOWS]
+                + ["dow_mean_4w", "roll_ratio_7_28"])
+INTERACTION_COLS = ["cat_x_dow", "wh_x_dow"]
+
+
+def add_history_features(train, test, lags=HISTORY_LAGS, windows=ROLLING_WINDOWS,
+                         min_shift=MIN_SHIFT):
+    """Add lag and rolling-mean features of `sales` to train and test.
+
+    Every feature for day d uses only sales from day d - min_shift or earlier.
+    The test set covers the 14 days after train, so a test row never needs a
+    sales value that is unknown at prediction time.
+
+    The sales history is stored in a wide table (one row per calendar day, one
+    column per item), so "14 days ago" means 14 calendar days even when an item
+    has missing days.
+    """
+    hist = pd.concat([train[["unique_id", "date", "sales"]],
+                      test[["unique_id", "date"]]], ignore_index=True)
+    wide = hist.pivot_table(index="date", columns="unique_id", values="sales",
+                            aggfunc="mean", dropna=False)
+    days = pd.date_range(hist["date"].min(), hist["date"].max(), freq="D")
+    wide = wide.reindex(days).astype("float32")
+
+    tables = {f"lag_{l}": wide.shift(l) for l in lags}
+    for w in windows:
+        tables[f"roll_mean_{w}"] = wide.rolling(w, min_periods=1).mean().shift(min_shift)
+    # lags 14, 21, 28 and 35 are all the same weekday as day d
+    same_dow = np.stack([wide.shift(l).to_numpy() for l in (14, 21, 28, 35)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN at the start of a series
+        tables["dow_mean_4w"] = pd.DataFrame(np.nanmean(same_dow, axis=0),
+                                             index=wide.index, columns=wide.columns)
+
+    row_of = pd.Series(np.arange(len(wide.index)), index=wide.index)
+    col_of = pd.Series(np.arange(len(wide.columns)), index=wide.columns)
+
+    def attach(df):
+        df = df.copy()
+        r = row_of.reindex(df["date"]).to_numpy()
+        c = col_of.reindex(df["unique_id"]).to_numpy()
+        for name, table in tables.items():
+            df[name] = table.to_numpy()[r, c]
+        # trend: recent level compared with the longer average
+        df["roll_ratio_7_28"] = (df["roll_mean_7"] / (df["roll_mean_28"] + 1)).astype("float32")
+        return df
+
+    return attach(train), attach(test)
+
+
+def add_interaction_features(train, test):
+    """Category x weekday and warehouse x weekday codes for train and test.
+
+    Assignment 1 showed that the weekly pattern differs by product category and
+    by warehouse, so we give the model these combinations directly. The codes
+    are built from both frames so that train and test use the same mapping.
+    """
+    cats = sorted(set(train["L1_category_name_en"]) | set(test["L1_category_name_en"]))
+    whs = sorted(set(train["warehouse"]) | set(test["warehouse"]))
+
+    def attach(df):
+        df = df.copy()
+        cat = pd.Categorical(df["L1_category_name_en"], categories=cats).codes
+        wh = pd.Categorical(df["warehouse"], categories=whs).codes
+        df["cat_x_dow"] = (cat * 7 + df["dayofweek"].to_numpy()).astype("int16")
+        df["wh_x_dow"] = (wh * 7 + df["dayofweek"].to_numpy()).astype("int16")
+        return df
+
+    return attach(train), attach(test)
