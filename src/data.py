@@ -202,3 +202,29 @@ def add_interaction_features(train, test):
         return df
 
     return attach(train), attach(test)
+
+
+PRICE_COLS = ["price_ratio", "disc_price_ratio", "n_discount_types"]
+
+
+def add_price_features(train, test):
+    """Price and discount relative to the item's usual price.
+
+    A 10-unit discount means something different for a cheap and an expensive
+    item, so we compare each price with the item's median price. Prices are known
+    in advance for the test days, so using them does not leak the target.
+    """
+    prices = pd.concat([train[["unique_id", "sell_price_main"]],
+                        test[["unique_id", "sell_price_main"]]])
+    usual = prices.groupby("unique_id")["sell_price_main"].median()
+
+    def attach(df):
+        df = df.copy()
+        base = df["unique_id"].map(usual).replace(0, np.nan)
+        df["price_ratio"] = (df["sell_price_main"] / base).astype("float32")
+        paid = df["sell_price_main"] * (1 - df["max_discount"])
+        df["disc_price_ratio"] = (paid / base).astype("float32")
+        df["n_discount_types"] = (df[DISCOUNT_COLS] > 0).sum(axis=1).astype("int8")
+        return df
+
+    return attach(train), attach(test)

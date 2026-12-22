@@ -1,4 +1,4 @@
-"""Baseline models for Assignment 1.
+"""Baseline models (Assignment 1) and the LightGBM solution (Assignment 2).
 
 Every model has the same interface:
     model.fit(train_df)          # train_df contains a `sales` column
@@ -266,3 +266,93 @@ def all_baselines(seed=42):
         ridge_baseline(),
         random_forest_baseline(seed=seed),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Assignment 2: LightGBM with history features
+# ---------------------------------------------------------------------------
+
+# Item statistics computed on the training rows themselves (target encoding).
+# They leak the target into the training rows, so the LightGBM model replaces
+# them with strictly past history features (lags and rolling means).
+ITEM_STAT_COLS = ["item_mean", "item_median", "item_std", "item_dow_mean"]
+
+LGB_CATEGORICAL = (["dayofweek", "warehouse_code"] + [c + "_code" for c in CATEGORY_COLS]
+                   + ["cat_x_dow", "wh_x_dow"])
+
+LGB_PARAMS = {
+    "objective": "regression",
+    "learning_rate": 0.05,
+    "num_leaves": 255,
+    "min_data_in_leaf": 100,
+    "feature_fraction": 0.8,
+    "bagging_fraction": 0.8,
+    "bagging_freq": 1,
+    "lambda_l2": 1.0,
+    "verbose": -1,
+    "seed": 42,
+}
+
+
+class LightGBMForecaster(BaseForecaster):
+    """Gradient boosting on the Assignment 1 features plus `extra_cols`.
+
+    - trains on log1p(sales) with the evaluation weights as sample weights
+    - `extra_cols` are columns already present in the data frames (history,
+      interaction and price features from src/data.py); missing values are kept
+      as NaN, which LightGBM handles natively
+    - `drop` removes columns from the Assignment 1 feature set
+    """
+
+    def __init__(self, extra_cols, name="LightGBM", recent_days=730, params=None,
+                 num_boost_round=800, drop=ITEM_STAT_COLS, log_target=True):
+        self.extra_cols = list(extra_cols)
+        self.name = name
+        self.recent_days = recent_days
+        self.params = {**LGB_PARAMS, **(params or {})}
+        self.num_boost_round = num_boost_round
+        self.drop = list(drop or [])
+        self.log_target = log_target
+
+    def _features(self, df):
+        X = self.features_.transform(df)
+        X = X.drop(columns=[c for c in self.drop if c in X.columns])
+        X["dayofweek"] = df["date"].dt.dayofweek.to_numpy()
+        for col in self.extra_cols:
+            X[col] = df[col].to_numpy(dtype="float32")
+        return X
+
+    def fit(self, train):
+        import lightgbm as lgb
+
+        super().fit(train)
+        if self.recent_days:
+            start = train["date"].max() - pd.Timedelta(days=self.recent_days)
+            fit_df = train[train["date"] > start]
+        else:
+            fit_df = train
+        self.features_ = TabularFeatures().fit(train)
+        X = self._features(fit_df)
+        y = fit_df["sales"].to_numpy(dtype=float)
+        if self.log_target:
+            y = np.log1p(y)
+        w = fit_df["weight"].to_numpy() if "weight" in fit_df.columns else None
+        cats = [c for c in LGB_CATEGORICAL if c in X.columns]
+        data = lgb.Dataset(X, y, weight=w, categorical_feature=cats, free_raw_data=True)
+        self.booster_ = lgb.train(self.params, data, num_boost_round=self.num_boost_round)
+        self.feature_names_ = list(X.columns)
+        self.max_target_ = float(y.max())
+        return self
+
+    def predict(self, df):
+        pred = self.booster_.predict(self._features(df))
+        pred = np.clip(pred, 0 if self.log_target else None, self.max_target_)
+        if self.log_target:
+            pred = np.expm1(pred)
+        return np.clip(pred, 0, None)
+
+    def feature_importance(self):
+        """Share of the total gain contributed by each feature."""
+        gain = self.booster_.feature_importance(importance_type="gain")
+        return (pd.Series(gain / gain.sum(), index=self.feature_names_)
+                .sort_values(ascending=False))
