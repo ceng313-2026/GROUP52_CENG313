@@ -305,7 +305,8 @@ class LightGBMForecaster(BaseForecaster):
     """
 
     def __init__(self, extra_cols, name="LightGBM", recent_days=730, params=None,
-                 num_boost_round=800, drop=ITEM_STAT_COLS, log_target=True):
+                 num_boost_round=800, drop=ITEM_STAT_COLS, log_target=True,
+                 relative_to=None):
         self.extra_cols = list(extra_cols)
         self.name = name
         self.recent_days = recent_days
@@ -313,6 +314,17 @@ class LightGBMForecaster(BaseForecaster):
         self.num_boost_round = num_boost_round
         self.drop = list(drop or [])
         self.log_target = log_target
+        # relative target: learn log1p(sales) - log1p(level), where level is the
+        # first available column of `relative_to` (e.g. the recent weekday mean)
+        self.relative_to = list(relative_to or [])
+
+    def _level(self, df):
+        """log1p of the item's recent level, used by the relative target."""
+        level = pd.Series(np.nan, index=df.index, dtype=float)
+        for col in self.relative_to:
+            level = level.fillna(df[col].astype(float))
+        level = level.fillna(self.global_value_).clip(lower=0)
+        return np.log1p(level.to_numpy())
 
     def _features(self, df):
         X = self.features_.transform(df)
@@ -336,6 +348,9 @@ class LightGBMForecaster(BaseForecaster):
         y = fit_df["sales"].to_numpy(dtype=float)
         if self.log_target:
             y = np.log1p(y)
+        if self.relative_to:
+            y = y - self._level(fit_df)
+            self.min_target_ = float(y.min())
         w = fit_df["weight"].to_numpy() if "weight" in fit_df.columns else None
         cats = [c for c in LGB_CATEGORICAL if c in X.columns]
         data = lgb.Dataset(X, y, weight=w, categorical_feature=cats, free_raw_data=True)
@@ -346,7 +361,10 @@ class LightGBMForecaster(BaseForecaster):
 
     def predict(self, df):
         pred = self.booster_.predict(self._features(df))
-        pred = np.clip(pred, 0 if self.log_target else None, self.max_target_)
+        if self.relative_to:
+            pred = np.clip(pred, self.min_target_, self.max_target_) + self._level(df)
+        else:
+            pred = np.clip(pred, 0 if self.log_target else None, self.max_target_)
         if self.log_target:
             pred = np.expm1(pred)
         return np.clip(pred, 0, None)
