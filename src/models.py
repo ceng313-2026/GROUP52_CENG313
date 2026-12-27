@@ -374,3 +374,28 @@ class LightGBMForecaster(BaseForecaster):
         gain = self.booster_.feature_importance(importance_type="gain")
         return (pd.Series(gain / gain.sum(), index=self.feature_names_)
                 .sort_values(ascending=False))
+
+
+class EnsembleForecaster(BaseForecaster):
+    """Weighted average of the predictions of several models.
+
+    Models whose errors are in different places partly cancel each other out,
+    so the average is often better than each model alone.
+    """
+
+    def __init__(self, models, weights=None, name="Ensemble"):
+        self.models = list(models)
+        self.weights = np.asarray(weights if weights is not None
+                                  else [1.0 / len(self.models)] * len(self.models), dtype=float)
+        self.weights = self.weights / self.weights.sum()
+        self.name = name
+
+    def fit(self, train):
+        super().fit(train)
+        for model in self.models:
+            model.fit(train)
+        return self
+
+    def predict(self, df):
+        preds = np.column_stack([m.predict(df) for m in self.models])
+        return preds @ self.weights
